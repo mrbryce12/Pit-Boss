@@ -312,6 +312,7 @@ async def stats(inter: discord.Interaction, position: str,
 # ---- /topscorers: best fantasy scores from one NFL game window -------------
 # Game windows, decided by each game's kickoff time in US Central.
 WINDOWS = {
+    "all": "Entire Week (all games)",
     "tnf": "Thursday Night",
     "intl": "Sunday Morning (International)",
     "early": "Sunday Early",
@@ -346,8 +347,8 @@ def game_window(kickoff_unix):
     return "other"             # Friday, Saturday, Christmas, etc.
 
 
-@tree.command(name="topscorers", description="Top 5 scorers at each position from one NFL game window")
-@app_commands.describe(window="Which games (TNF, Sunday early/late, SNF, MNF...)",
+@tree.command(name="topscorers", description="Top 5 scorers at each position for a whole NFL week or one game window")
+@app_commands.describe(window="Entire week, or one window (TNF, Sunday early/late, SNF, MNF...)",
                        week="NFL week (leave blank for the current week)")
 @app_commands.choices(window=[app_commands.Choice(name=n, value=k) for k, n in WINDOWS.items()])
 async def topscorers(inter: discord.Interaction, window: app_commands.Choice[str],
@@ -362,7 +363,7 @@ async def topscorers(inter: discord.Interaction, window: app_commands.Choice[str
     wk = sched.get("week", str(week or "?"))
     games, teams_in_window = [], set()
     for m in as_list(sched.get("matchup")):
-        if game_window(m["kickoff"]) != window.value:
+        if window.value != "all" and game_window(m["kickoff"]) != window.value:
             continue
         sides = as_list(m.get("team"))
         away = next((t["id"] for t in sides if t.get("isHome") == "0"), sides[0]["id"])
@@ -390,8 +391,9 @@ async def topscorers(inter: discord.Interaction, window: app_commands.Choice[str
         if pts != 0:
             by_pos[p["pos"]].append((pts, r["id"], p))
 
-    embed = discord.Embed(title=f"🔥 Top Scorers — Week {wk} · {window.name}",
-                          description="**Games:** " + ", ".join(games), color=GOLD)
+    label = "Entire Week" if window.value == "all" else window.name
+    embed = discord.Embed(title=f"🔥 Top Scorers — Week {wk} · {label}",
+                          description=f"**Games ({len(games)}):** " + ", ".join(games), color=GOLD)
     if not any(by_pos.values()):
         embed.description += "\n\nNo points scored yet — these games may not have started."
         await inter.followup.send(embed=embed)
