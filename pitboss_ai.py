@@ -29,6 +29,7 @@ the slash commands keep working.
 """
 
 import html
+import asyncio
 import json
 import os
 import re
@@ -604,18 +605,22 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"team": {"type": "string"}}}},
     {"name": "bye_adjusted_scores",
      "description": "Rule 4g recount: adds the team-unit bye credit (Team QB / Team PK / Team PN whose NFL "
-                    "team is on bye gets that week's average score for the position) to Blue Chip scores. "
+                    "team is on bye gets that week's average score for the position) where the commissioners "
+                    "HAVEN'T entered it yet. Past weeks already have it: the commissioners type the credit in as "
+                    "the bye unit's MFL score, so it's in the team score and standings. "
                     "Default: one week (live or final) - every matchup with raw score, credits, adjusted "
                     "score, who wins/leads and any result that FLIPS. standings=true: rebuilds the whole "
                     "season through_week with credits every week, new W-L, PF, playoff seeds and first "
-                    "teams out; credits_from_week=N applies credits only from week N on (e.g. "
-                    "week 13 only = through_week 13, credits_from_week 13: 'project the week 13 records'). "
+                    "teams out. By default credits are added ONLY in through_week (earlier weeks as MFL has "
+                    "them) - right for 'recount week 13 / project the week 13 records'. all_weeks=true "
+                    "adds credits to every week; credits_from_week=N from week N on. "
                     "Use for any 'recount', 'add the TM averages', bye-credit or adjusted standings question. "
                     "One call with standings=true answers 'recount week X and show the playoff picture'.",
      "input_schema": {"type": "object", "properties": {
          "week": {"type": "integer", "description": "NFL week; omit for the current week"},
          "team": {"type": "string"}, "standings": {"type": "boolean"},
-         "through_week": {"type": "integer"}, "credits_from_week": {"type": "integer"}}}},
+         "through_week": {"type": "integer"}, "credits_from_week": {"type": "integer"},
+         "all_weeks": {"type": "boolean"}}}},
     {"name": "auction_results",
      "description": "Free-agent auction results for any season (2014+): biggest winning bids, by team or player, with totals.",
      "input_schema": {"type": "object", "properties": {
@@ -3016,8 +3021,8 @@ class Brain:
         if done and all(f.get("result") for m in ms for f in self.as_list(m.get("franchise"))):
             for m in ms:
                 games.append([{"id": f["id"], "score": float(f.get("score") or 0), "final": True,
-                               "players": [{"id": p["id"], "status": p.get("status"), "score": float(p.get("score") or 0)}
-                                           for p in self.as_list(f.get("player"))]}
+                               "players": [{"id": p["id"], "status": p.get("status"), "score": float(p.get("score") or 0),
+                                            "raw": p.get("score")} for p in self.as_list(f.get("player"))]}
                               for f in self.as_list(m.get("franchise"))])
             return games
         d = await self.mfl.get("liveScoring", max_age=60, W=str(week))
@@ -3028,13 +3033,16 @@ class Brain:
                 g.append({"id": f["id"], "score": float(f.get("score") or 0),
                           "final": int(f.get("gameSecondsRemaining") or 0) == 0
                                    and int(f.get("playersYetToPlay") or 0) == 0,
-                          "players": [{"id": p["id"], "status": p.get("status"), "score": float(p.get("score") or 0)}
-                                      for p in pl]})
+                          "players": [{"id": p["id"], "status": p.get("status"), "score": float(p.get("score") or 0),
+                                       "raw": p.get("score")} for p in pl]})
             games.append(g)
         return games
 
     async def _bye_credit_week(self, week, players):
-        """(credits {fid: [(pos, unit name, avg)]}, averages {pos: avg}, bye NFL teams, games)."""
+        """(credits {fid: [(pos, unit name, avg)]}, averages {pos: avg}, bye NFL teams, games).
+        The commissioners enter the official credit as the bye unit's own MFL score (verified weeks 5-12
+        of 2026), so it's already in MFL's team scores. Only a bye unit with NO score yet (null/blank/0)
+        gets an estimated credit here."""
         sched = await self.mfl.get("nflSchedule", max_age=3600, host=self.bot["API_HOST"], W=str(week))
         playing = {t.get("id") for m in self.as_list((sched.get("nflSchedule") or {}).get("matchup"))
                    for t in self.as_list(m.get("team"))}
@@ -3059,12 +3067,17 @@ class Brain:
                     on_bye = [p for p in (started or mine) if units[p["id"]]["team"] not in playing]
                     live_starter = [p for p in started if units[p["id"]]["team"] in playing]
                     if on_bye and not live_starter:
-                        cr.append((pos, units[on_bye[0]["id"]]["name"], avgs[pos]))
+                        u = on_bye[0]
+                        if u.get("raw") not in (None, "") and float(u.get("raw") or 0) > 0:
+                            self.__dict__.setdefault("_entered", {})[(week, f["id"], pos)] = (units[u["id"]]["name"], float(u["raw"]))
+                            continue                # commissioners already entered it in MFL
+                        cr.append((pos, units[u["id"]]["name"], avgs[pos]))
                 credits[f["id"]] = cr
         return credits, avgs, bye, games
 
     async def bye_adjusted_scores(self, week=None, team=None, standings=False, through_week=None,
-                                  credits_from_week=None):
+                                  credits_from_week=None, all_weeks=False):
+        self._entered = {}
         teams = await self.mfl.teams()
         players = await self.mfl.players()
         cur, _ = await self._current_week()
@@ -3100,21 +3113,31 @@ class Brain:
                     if raw_w != adj_w:
                         line += f" **FLIPPED: MFL shows {teams.get(raw_w, raw_w) if raw_w else 'a tie'}**"
                 out.append(line)
-            out.append("MFL's own scores do NOT include these credits (commissioners apply them after MNF).")
+            entered = {k: v for k, v in self.__dict__.get("_entered", {}).items() if k[0] == wk}
+            if entered:
+                out.append("Already credited in MFL by the commissioners (included in the scores above, nothing added): "
+                           + "; ".join(f"{teams.get(k[1], k[1])} {k[2]} {v[0]} {v[1]:.2f}" for k, v in entered.items()))
+            if any(credits.values()):
+                out.append("Credits marked + are for bye units the commissioners haven't scored yet: the average of "
+                           "every NFL team unit at that position that played this week (league ruling). They're "
+                           "projections until the commissioners enter the official number as the unit's MFL score after MNF.")
+            else:
+                out.append("No bye units waiting on a credit: MFL's scores for this week are already complete.")
             return "\n".join(out)
 
         # Season standings with every week's credits
         lg = (await self.mfl.get("league", max_age=86400))["league"]
         last_reg = int(lg.get("lastRegularSeasonWeek") or 13)
         upto = min(int(through_week or week or min(cur, last_reg)), last_reg)
-        cfrom = max(1, int(credits_from_week or 1))
+        cfrom = 1 if all_weeks else max(1, int(credits_from_week or upto))
         division_of = {f["id"]: f.get("division") for f in self.as_list(lg["franchises"]["franchise"])}
         rec = {f: {"id": f, "w": 0, "l": 0, "t": 0, "pf": 0.0, "pf_raw": 0.0, "w_raw": 0, "credit": 0.0} for f in teams}
         notes, live_weeks = [], []
         for w in range(1, upto + 1):
-            credits, avgs, bye, games = await self._bye_credit_week(w, players)
-            if w < cfrom:
-                credits = {}                    # MFL results as-is before credits_from_week
+            if w < cfrom:                       # MFL results as-is before the credit weeks
+                credits, games = {}, await self._week_games(w)
+            else:
+                credits, avgs, bye, games = await self._bye_credit_week(w, players)
             for g in games:
                 if len(g) != 2 or not any(f["score"] for f in g):
                     continue
@@ -3167,8 +3190,9 @@ class Brain:
             out.append(f"{teams.get(fid)}: {rr['h2hwlt']}, {rr['pf']:,.2f} PF with credits "
                        f"({rr['pf_raw']:,.2f} in MFL, +{rr['credit']:.2f}).")
         out.append(await self._tiebreak_notes([r for _, r, _ in seeds] + list(bubble), teams, from_mfl=False))
-        out.append("Note: MFL's standings do NOT include these credits; this is what the standings look like "
-                   "if every bye credit is applied. The commissioners make the official adjustment.")
+        out.append("Note: earlier weeks already include the commissioners' official bye credits (entered as the bye "
+                   "unit's MFL score). Only bye units with no score yet got an estimated credit here; the "
+                   "commissioners' entry is official.")
         return "\n".join(out)
 
     async def auction_results(self, year=None, team=None, player=None, count=20):
@@ -3438,7 +3462,13 @@ class Brain:
         try:
             return await fn(**args)
         except Exception as e:
-            return f"Lookup failed ({type(e).__name__}: {e}). Tell the user MFL didn't answer."
+            import traceback
+            print(f"Tool {name}({args}) failed: {e!r}")
+            traceback.print_exc()
+            if isinstance(e, (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, json.JSONDecodeError)):
+                return f"Lookup failed ({type(e).__name__}: {e}). Tell the user MFL didn't answer; try again in a minute."
+            return (f"Lookup failed with a Pit Boss code error ({type(e).__name__}: {e}). Tell the user it's a "
+                    f"bug on our side (not MFL) and Mike's been told; don't retry this tool.")
 
 
 # ---- Prompt -------------------------------------------------------------------
@@ -3551,9 +3581,11 @@ HOUSE_RULES = """
   the playoff-game tiebreakers in the common rule book (total yards, total TDs, longest TD...).
   Never say the tool doesn't show the tiebreaker order.
 - Team-unit byes (rule 4g): when a Team QB/PK/PN's NFL team is on bye, the owner gets that week's
-  average for the position. MFL scores do NOT include it. For any recount / "add the TM averages" /
-  adjusted result or adjusted standings question, call bye_adjusted_scores (one week, or
-  standings=true for the season and playoff picture). Don't hand-add credits or say you can't.
+  average for the position. The commissioners enter it after MNF as the bye unit's own score in MFL,
+  so COMPLETED weeks already include it in team scores, weekly results and standings: never re-add
+  credits to past weeks. Only the current week (or a week where a bye unit still shows no score)
+  needs an estimate: call bye_adjusted_scores (standings=true for the projected records and playoff
+  picture). Say estimated credits are estimates until the commissioners enter them.
 - Transactions: for any question about pickups, adds, drops, trades or IR moves beyond the last
   few days, or by week range, or "best pickups", use transaction_search (whole season, every season
   since 2014, with_points for points scored). Never say the history only goes back 60 days.

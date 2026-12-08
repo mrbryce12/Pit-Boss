@@ -20,6 +20,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import aiohttp
+import asyncio
+import json
 import discord
 from typing import Optional
 from discord import app_commands
@@ -62,11 +64,35 @@ class MFL:
             q["L"] = LEAGUE_ID  # NFL-wide exports on API_HOST must NOT send a league id
         if API_KEY:
             q["APIKEY"] = API_KEY
-        async with self.session.get(f"{host}/{YEAR}/export", params=q,
-                                    timeout=aiohttp.ClientTimeout(total=30)) as r:
-            data = await r.json(content_type=None)
-        self.cache[key] = (time.time(), data)
-        return data
+        # MFL throttles bursts: space requests out a little and retry on a bad answer.
+        if not hasattr(self, "_lock"):
+            self._lock, self._last = asyncio.Lock(), 0.0
+        last_err = None
+        for attempt in range(3):
+            async with self._lock:
+                wait = 0.35 - (time.time() - self._last)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                self._last = time.time()
+            try:
+                async with self.session.get(f"{host}/{YEAR}/export", params=q,
+                                            timeout=aiohttp.ClientTimeout(total=30)) as r:
+                    text = await r.text()
+                    if r.status != 200:
+                        raise RuntimeError(f"MFL HTTP {r.status} for {type_}: {text[:120]!r}")
+                data = json.loads(text)
+                if isinstance(data, dict) and "error" in data and len(data) <= 3:
+                    raise RuntimeError(f"MFL error for {type_}: {data['error']}")
+                self.cache[key] = (time.time(), data)
+                return data
+            except Exception as e:
+                last_err = e
+                print(f"MFL {type_} {params} try {attempt + 1} failed: {e!r}"[:300])
+                await asyncio.sleep(1.5 * (attempt + 1))
+        if hit:                       # stale copy beats nothing
+            print(f"MFL {type_}: using cached copy from {int(time.time() - hit[0])}s ago")
+            return hit[1]
+        raise last_err
 
     async def teams(self):
         d = await self.get("league", max_age=86400)
