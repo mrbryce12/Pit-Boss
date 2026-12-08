@@ -48,11 +48,11 @@ except ImportError:  # requirements not installed yet
 # ---- Settings you might want to change -------------------------------------
 FAST_MODEL = "claude-haiku-5-5"     # everyday questions
 SMART_MODEL = "claude-sonnet-5-5"   # trade questions
-MAX_OUTPUT_TOKENS = 4000            # hard ceiling per answer (includes thinking)
+MAX_OUTPUT_TOKENS = 8000            # hard ceiling per answer (includes thinking)
 MAX_TOOL_ROUNDS = 6                 # how many lookups it can chain per question
 DAILY_REQUEST_LIMIT = 300           # whole server, resets at midnight Central
 USER_COOLDOWN_SECONDS = 8           # per person, stops spam
-USER_DAILY_LIMIT = 8                # questions per person per day (0 = no limit)
+USER_DAILY_LIMIT = 10                # questions per person per day (0 = no limit)
 TRAINERS_UNLIMITED = True           # trainers skip the per-person limit
 REPLY_CHAIN_DEPTH = 8               # earlier messages read for context
 RECENT_CONTEXT_MESSAGES = 12        # recent channel messages read when it is not a reply
@@ -130,6 +130,11 @@ PRICES = {FAST_MODEL: (0.10, 0.50), SMART_MODEL: (2.00, 10.00)}
 TRADE_WORDS = re.compile(
     r"\b(trade[sd]?|trading|deal|offer(ed)?|evaluat\w*|accept|fleec\w*|"
     r"who won|worth it|sell|buy|swap|package)\b", re.I)
+
+# Big multi-step math (recounts, standings, playoff what-ifs, projections) also goes to SMART_MODEL.
+HEAVY_WORDS = re.compile(
+    r"\b(recount|recalculat\w*|project\w*|playoff\w*|standings|seed\w*|what[- ]if|"
+    r"tiebreak\w*|bye (week )?averages?|adjust\w*)\b", re.I)
 
 HERE = Path(__file__).parent
 PERSONA_FILE = HERE / "personality" / "persona.md"
@@ -603,12 +608,14 @@ TOOLS = [
                     "Default: one week (live or final) - every matchup with raw score, credits, adjusted "
                     "score, who wins/leads and any result that FLIPS. standings=true: rebuilds the whole "
                     "season through_week with credits every week, new W-L, PF, playoff seeds and first "
-                    "teams out. Use for any 'recount', 'add the TM averages', bye-credit or adjusted "
-                    "standings question.",
+                    "teams out; credits_from_week=N applies credits only from week N on (e.g. "
+                    "week 13 only = through_week 13, credits_from_week 13: 'project the week 13 records'). "
+                    "Use for any 'recount', 'add the TM averages', bye-credit or adjusted standings question. "
+                    "One call with standings=true answers 'recount week X and show the playoff picture'.",
      "input_schema": {"type": "object", "properties": {
          "week": {"type": "integer", "description": "NFL week; omit for the current week"},
          "team": {"type": "string"}, "standings": {"type": "boolean"},
-         "through_week": {"type": "integer"}}}},
+         "through_week": {"type": "integer"}, "credits_from_week": {"type": "integer"}}}},
     {"name": "auction_results",
      "description": "Free-agent auction results for any season (2014+): biggest winning bids, by team or player, with totals.",
      "input_schema": {"type": "object", "properties": {
@@ -947,12 +954,13 @@ class Brain:
         g = w + l + t
         return (w + 0.5 * t) / g if g else 0.0
 
-    async def _tiebreak_notes(self, rows, teams):
+    async def _tiebreak_notes(self, rows, teams, from_mfl=True):
         """Explain, per the Godfather Common Rule Book, how teams with the same record are ordered."""
         out = ["Tiebreakers (Godfather Common Rule Book, same for standings, playoff spots and waiver order): "
                "#1 win %, #2 total points scored, #3 head-to-head (only for a 2-team tie; skipped for 3+), "
-               "#4 division win %, #5 power rank. MFL's standings already apply them in this order, so the "
-               "listed order IS the tiebreaker order."]
+               "#4 division win %, #5 power rank."
+               + (" MFL's standings already apply them in this order, so the listed order IS the tiebreaker order."
+                  if from_mfl else " This table is sorted by win %, then total points.")]
         groups = {}
         for r in rows:
             groups.setdefault(round(self._pct(r.get("h2hwlt")), 4), []).append(r)
@@ -2148,7 +2156,7 @@ class Brain:
             last = seeds[-1][1]
             out.append("First teams out: " + "; ".join(
                 f"{teams.get(r['id'])} ({r['h2hwlt']}, {float(r['pf']):,.1f} PF, {self.bot['games_back'](r, last):g} GB)" for r in bubble))
-        out.append(await self._tiebreak_notes([r for _, r, _ in seeds] + list(bubble or []), teams))
+        out.append(await self._tiebreak_notes([r for _, r, _ in seeds] + list(bubble or []), teams, from_mfl=False))
         return "\n".join(out)
 
     # -- Scoring stats calculator: averages / totals by position, any week range --
@@ -3055,7 +3063,8 @@ class Brain:
                 credits[f["id"]] = cr
         return credits, avgs, bye, games
 
-    async def bye_adjusted_scores(self, week=None, team=None, standings=False, through_week=None):
+    async def bye_adjusted_scores(self, week=None, team=None, standings=False, through_week=None,
+                                  credits_from_week=None):
         teams = await self.mfl.teams()
         players = await self.mfl.players()
         cur, _ = await self._current_week()
@@ -3097,12 +3106,15 @@ class Brain:
         # Season standings with every week's credits
         lg = (await self.mfl.get("league", max_age=86400))["league"]
         last_reg = int(lg.get("lastRegularSeasonWeek") or 13)
-        upto = min(int(through_week or min(cur, last_reg)), last_reg)
+        upto = min(int(through_week or week or min(cur, last_reg)), last_reg)
+        cfrom = max(1, int(credits_from_week or 1))
         division_of = {f["id"]: f.get("division") for f in self.as_list(lg["franchises"]["franchise"])}
         rec = {f: {"id": f, "w": 0, "l": 0, "t": 0, "pf": 0.0, "pf_raw": 0.0, "w_raw": 0, "credit": 0.0} for f in teams}
         notes, live_weeks = [], []
         for w in range(1, upto + 1):
             credits, avgs, bye, games = await self._bye_credit_week(w, players)
+            if w < cfrom:
+                credits = {}                    # MFL results as-is before credits_from_week
             for g in games:
                 if len(g) != 2 or not any(f["score"] for f in g):
                     continue
@@ -3134,7 +3146,9 @@ class Brain:
             r["h2hwlt"] = f"{r['w']}-{r['l']}-{r['t']}"
         seeds, bubble = self.bot["playoff_picture"](
             [{**r, "pf": f"{r['pf']:.2f}"} for r in table], division_of)
-        out = [f"Standings through week {upto} WITH rule 4g bye credits every week (ties: win %, then total points)"
+        span = "every week" if cfrom == 1 else (f"week {cfrom} only" if cfrom == upto else f"weeks {cfrom}-{upto}")
+        out = [f"Standings through week {upto} WITH rule 4g bye credits applied in {span}"
+               + (" (other weeks as MFL has them)" if cfrom > 1 else "")
                + (f" - week(s) {sorted(set(live_weeks))} still LIVE, so those results are projections" if live_weeks else "") + ":"]
         if notes:
             out.append("Results that flip with credits: " + "; ".join(notes))
@@ -3152,7 +3166,7 @@ class Brain:
             rr = rec.get(fid)
             out.append(f"{teams.get(fid)}: {rr['h2hwlt']}, {rr['pf']:,.2f} PF with credits "
                        f"({rr['pf_raw']:,.2f} in MFL, +{rr['credit']:.2f}).")
-        out.append(await self._tiebreak_notes([r for _, r, _ in seeds] + list(bubble), teams))
+        out.append(await self._tiebreak_notes([r for _, r, _ in seeds] + list(bubble), teams, from_mfl=False))
         out.append("Note: MFL's standings do NOT include these credits; this is what the standings look like "
                    "if every bye credit is applied. The commissioners make the official adjustment.")
         return "\n".join(out)
@@ -3555,8 +3569,10 @@ HOUSE_RULES = """
 """.strip()
 
 
-def build_system(ctx):
-    persona = _read_text(PERSONA_FILE, "You are Pit Boss, the Blue Chip league's casino pit boss.")
+def build_system(ctx, persona=True):
+    persona = (_read_text(PERSONA_FILE, "You are Pit Boss, the Blue Chip league's casino pit boss.")
+               if persona else "You are Pit Boss, the Blue Chip league's gruff casino pit boss. "
+               "Answer briefly in a dry, no-nonsense voice.")
     mems = approved_memories()[-MAX_MEMORIES_IN_PROMPT:]
     mem_text = "\n".join(f"- #{m['id']}: {m['fact']}" for m in mems) or "- (nothing yet)"
     owners = load_owners()
@@ -3726,7 +3742,7 @@ def setup(client, tree, mfl, bot_globals):
             convo = (("Recent messages in this channel (context only; may be unrelated):\n"
                       + "\n".join(recent) + "\n\n") if recent else "") + \
                     f"Now {ctx['author']} says: {text}"
-        model = SMART_MODEL if TRADE_WORDS.search(text) else FAST_MODEL
+        model = SMART_MODEL if (TRADE_WORDS.search(text) or HEAVY_WORDS.search(text)) else FAST_MODEL
         messages = [{"role": "user", "content": convo}]
         system = build_system(ctx)
         async def run_tools(resp):
@@ -3777,7 +3793,22 @@ def setup(client, tree, mfl, bot_globals):
         reply = "\n".join(b.text for b in resp.content if b.type == "text").strip()
         if not reply:
             print(f"AI: empty answer (stop_reason={resp.stop_reason}, "
-                  f"blocks={[b.type for b in resp.content]})")
+                  f"blocks={[b.type for b in resp.content]}) - retrying without the persona")
+            try:
+                plain = build_system(ctx, persona=False)
+                retry_msgs = [m for m in messages if not (m["role"] == "assistant" and
+                                                         m["content"] == "(thinking)")]
+                if retry_msgs[-1]["role"] == "assistant":
+                    retry_msgs.append({"role": "user", "content": "Give the final answer now, briefly."})
+                resp = await ai.messages.create(model=SMART_MODEL, max_tokens=MAX_OUTPUT_TOKENS,
+                                                system=plain, tools=all_tools, messages=retry_msgs,
+                                                tool_choice={"type": "none"})
+                record_usage(SMART_MODEL, resp.usage)
+                reply = "\n".join(b.text for b in resp.content if b.type == "text").strip()
+                if not reply:
+                    print(f"AI: retry also empty (stop_reason={resp.stop_reason})")
+            except Exception as e:
+                print("AI: retry failed:", repr(e))
         return reply or ("🎲 That one's too big for one hand. Narrow it down: one team, one "
                          "position, or one player.")
 
