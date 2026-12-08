@@ -597,6 +597,18 @@ TOOLS = [
      "description": "LIVE game-day scores for every matchup this week (players playing / yet to play); with a "
                     "team, each starter's live points and game status.",
      "input_schema": {"type": "object", "properties": {"team": {"type": "string"}}}},
+    {"name": "bye_adjusted_scores",
+     "description": "Rule 4g recount: adds the team-unit bye credit (Team QB / Team PK / Team PN whose NFL "
+                    "team is on bye gets that week's average score for the position) to Blue Chip scores. "
+                    "Default: one week (live or final) - every matchup with raw score, credits, adjusted "
+                    "score, who wins/leads and any result that FLIPS. standings=true: rebuilds the whole "
+                    "season through_week with credits every week, new W-L, PF, playoff seeds and first "
+                    "teams out. Use for any 'recount', 'add the TM averages', bye-credit or adjusted "
+                    "standings question.",
+     "input_schema": {"type": "object", "properties": {
+         "week": {"type": "integer", "description": "NFL week; omit for the current week"},
+         "team": {"type": "string"}, "standings": {"type": "boolean"},
+         "through_week": {"type": "integer"}}}},
     {"name": "auction_results",
      "description": "Free-agent auction results for any season (2014+): biggest winning bids, by team or player, with totals.",
      "input_schema": {"type": "object", "properties": {
@@ -2982,6 +2994,169 @@ class Brain:
                         for p in starters))
         return "\n".join(out)
 
+    # -- Rule 4g: team-unit bye credits (TMQB/TMPK/TMPN on NFL bye get that week's position average) --
+    TEAM_UNITS = ("TMQB", "TMPK", "TMPN")
+
+    async def _week_games(self, week):
+        """Fantasy matchups for a week: list of games, each a list of franchise dicts with
+        id, score, final(bool), players [{id, status, score}]. Final weeks come from weeklyResults,
+        the live/unfinished week from liveScoring."""
+        d = await self.mfl.get("weeklyResults", max_age=900, W=str(week))
+        ms = self.as_list((d.get("weeklyResults") or {}).get("matchup"))
+        games = []
+        done = ms and any(float(f.get("score") or 0) for m in ms for f in self.as_list(m.get("franchise")))
+        if done and all(f.get("result") for m in ms for f in self.as_list(m.get("franchise"))):
+            for m in ms:
+                games.append([{"id": f["id"], "score": float(f.get("score") or 0), "final": True,
+                               "players": [{"id": p["id"], "status": p.get("status"), "score": float(p.get("score") or 0)}
+                                           for p in self.as_list(f.get("player"))]}
+                              for f in self.as_list(m.get("franchise"))])
+            return games
+        d = await self.mfl.get("liveScoring", max_age=60, W=str(week))
+        for m in self.as_list((d.get("liveScoring") or {}).get("matchup")):
+            g = []
+            for f in self.as_list(m.get("franchise")):
+                pl = self.as_list((f.get("players") or {}).get("player"))
+                g.append({"id": f["id"], "score": float(f.get("score") or 0),
+                          "final": int(f.get("gameSecondsRemaining") or 0) == 0
+                                   and int(f.get("playersYetToPlay") or 0) == 0,
+                          "players": [{"id": p["id"], "status": p.get("status"), "score": float(p.get("score") or 0)}
+                                      for p in pl]})
+            games.append(g)
+        return games
+
+    async def _bye_credit_week(self, week, players):
+        """(credits {fid: [(pos, unit name, avg)]}, averages {pos: avg}, bye NFL teams, games)."""
+        sched = await self.mfl.get("nflSchedule", max_age=3600, host=self.bot["API_HOST"], W=str(week))
+        playing = {t.get("id") for m in self.as_list((sched.get("nflSchedule") or {}).get("matchup"))
+                   for t in self.as_list(m.get("team"))}
+        avgs = {}
+        for pos in self.TEAM_UNITS:
+            d = await self.mfl.get("playerScores", max_age=900, W=str(week), POSITION=pos, COUNT="100")
+            vals = [float(s.get("score") or 0) for s in self.as_list((d.get("playerScores") or {}).get("playerScore"))
+                    if players.get(s["id"], {}).get("team") in playing]
+            avgs[pos] = round(sum(vals) / len(vals), 2) if vals else 0.0
+        units = {pid: p for pid, p in players.items() if p.get("pos") in self.TEAM_UNITS}
+        bye = sorted({p["team"] for p in units.values()} - playing) if playing else []
+        games = await self._week_games(week)
+        credits = {}
+        for g in games:
+            for f in g:
+                if f["id"] in credits:
+                    continue                       # doubleheader: credit once per week per team
+                cr = []
+                for pos in self.TEAM_UNITS:
+                    mine = [p for p in f["players"] if units.get(p["id"], {}).get("pos") == pos]
+                    started = [p for p in mine if p["status"] == "starter"]
+                    on_bye = [p for p in (started or mine) if units[p["id"]]["team"] not in playing]
+                    live_starter = [p for p in started if units[p["id"]]["team"] in playing]
+                    if on_bye and not live_starter:
+                        cr.append((pos, units[on_bye[0]["id"]]["name"], avgs[pos]))
+                credits[f["id"]] = cr
+        return credits, avgs, bye, games
+
+    async def bye_adjusted_scores(self, week=None, team=None, standings=False, through_week=None):
+        teams = await self.mfl.teams()
+        players = await self.mfl.players()
+        cur, _ = await self._current_week()
+        fid = self.bot["find_team"](team, teams) if team else None
+        if not standings:
+            wk = int(week or cur)
+            credits, avgs, bye, games = await self._bye_credit_week(wk, players)
+            if not games:
+                return f"No Blue Chip games found for week {wk}."
+            out = [f"Week {wk} scores WITH rule 4g team-unit bye credits (Team QB/K/P on NFL bye get that "
+                   f"week's average for the position: average of every NFL team unit that played, "
+                   f"zeros included). Averages: " + ", ".join(f"{p} {v:.2f}" for p, v in avgs.items())
+                   + f". NFL teams on bye: {', '.join(bye) or 'none'}."]
+            for g in games:
+                if fid and fid not in [f["id"] for f in g]:
+                    continue
+                rows = []
+                for f in g:
+                    add = sum(c[2] for c in credits.get(f["id"], []))
+                    rows.append((f, add, f["score"] + add))
+                parts = []
+                for f, add, adj in rows:
+                    why = ", ".join(f"+{c[2]:.2f} {c[0]} {c[1]} on bye" for c in credits.get(f["id"], []))
+                    parts.append(f"{teams.get(f['id'], f['id'])} {f['score']:.2f}" + (f" ({why}) = {adj:.2f}" if add else ""))
+                line = "- " + " vs ".join(parts)
+                if len(rows) == 2:
+                    (a, _, aa), (b, _, bb) = rows
+                    raw_w = a["id"] if a["score"] > b["score"] else b["id"] if b["score"] > a["score"] else None
+                    adj_w = a["id"] if aa > bb else b["id"] if bb > aa else None
+                    final = a["final"] and b["final"]
+                    verb = "wins" if final else "leads (live)"
+                    line += f" -> {teams.get(adj_w, adj_w) + ' ' + verb if adj_w else 'TIE'} by {abs(aa - bb):.2f}"
+                    if raw_w != adj_w:
+                        line += f" **FLIPPED: MFL shows {teams.get(raw_w, raw_w) if raw_w else 'a tie'}**"
+                out.append(line)
+            out.append("MFL's own scores do NOT include these credits (commissioners apply them after MNF).")
+            return "\n".join(out)
+
+        # Season standings with every week's credits
+        lg = (await self.mfl.get("league", max_age=86400))["league"]
+        last_reg = int(lg.get("lastRegularSeasonWeek") or 13)
+        upto = min(int(through_week or min(cur, last_reg)), last_reg)
+        division_of = {f["id"]: f.get("division") for f in self.as_list(lg["franchises"]["franchise"])}
+        rec = {f: {"id": f, "w": 0, "l": 0, "t": 0, "pf": 0.0, "pf_raw": 0.0, "w_raw": 0, "credit": 0.0} for f in teams}
+        notes, live_weeks = [], []
+        for w in range(1, upto + 1):
+            credits, avgs, bye, games = await self._bye_credit_week(w, players)
+            for g in games:
+                if len(g) != 2 or not any(f["score"] for f in g):
+                    continue
+                if not all(f["final"] for f in g):
+                    live_weeks.append(w)
+                adj = []
+                for f in g:
+                    add = sum(c[2] for c in credits.get(f["id"], []))
+                    adj.append(f["score"] + add)
+                    r = rec.setdefault(f["id"], {"id": f["id"], "w": 0, "l": 0, "t": 0, "pf": 0.0, "pf_raw": 0.0, "w_raw": 0, "credit": 0.0})
+                    r["pf_raw"] += f["score"]          # MFL counts a doubleheader score in both games
+                    r["pf"] += f["score"] + add
+                    r["credit"] += add
+                (a, b), (sa, sb) = g, adj
+                for x, sx, sy in ((a, sa, sb), (b, sb, sa)):
+                    r = rec[x["id"]]
+                    if sx > sy: r["w"] += 1
+                    elif sx < sy: r["l"] += 1
+                    else: r["t"] += 1
+                raw = (a["score"] > b["score"]) - (a["score"] < b["score"])
+                new = (sa > sb) - (sa < sb)
+                if raw != new:
+                    winner = teams.get(a["id"]) if new > 0 else teams.get(b["id"]) if new < 0 else "nobody (tie)"
+                    notes.append(f"Week {w} {teams.get(a['id'])} vs {teams.get(b['id'])}: MFL "
+                                 f"{a['score']:.2f}-{b['score']:.2f}, with credits {sa:.2f}-{sb:.2f} -> {winner} wins")
+        pct = lambda r: (r["w"] + 0.5 * r["t"]) / max(1, r["w"] + r["l"] + r["t"])
+        table = sorted(rec.values(), key=lambda r: (-pct(r), -r["pf"]))
+        for r in table:
+            r["h2hwlt"] = f"{r['w']}-{r['l']}-{r['t']}"
+        seeds, bubble = self.bot["playoff_picture"](
+            [{**r, "pf": f"{r['pf']:.2f}"} for r in table], division_of)
+        out = [f"Standings through week {upto} WITH rule 4g bye credits every week (ties: win %, then total points)"
+               + (f" - week(s) {sorted(set(live_weeks))} still LIVE, so those results are projections" if live_weeks else "") + ":"]
+        if notes:
+            out.append("Results that flip with credits: " + "; ".join(notes))
+        out.append("Seeds:")
+        for seed, r, is_div in seeds:
+            rr = rec[r["id"]]
+            out.append(f"{seed}. {teams.get(r['id'])} {r['h2hwlt']}, {rr['pf']:,.2f} PF (+{rr['credit']:.2f} credits)"
+                       + (" - division winner, bye" if is_div else ""))
+        last = seeds[-1][1] if seeds else None
+        for i, r in enumerate(bubble, 1):
+            rr = rec[r["id"]]
+            out.append(f"Out #{i}: {teams.get(r['id'])} {r['h2hwlt']}, {rr['pf']:,.2f} PF (+{rr['credit']:.2f} credits)"
+                       + (f", {self.bot['games_back'](r, last):g} GB" if last else ""))
+        if fid:
+            rr = rec.get(fid)
+            out.append(f"{teams.get(fid)}: {rr['h2hwlt']}, {rr['pf']:,.2f} PF with credits "
+                       f"({rr['pf_raw']:,.2f} in MFL, +{rr['credit']:.2f}).")
+        out.append(await self._tiebreak_notes([r for _, r, _ in seeds] + list(bubble), teams))
+        out.append("Note: MFL's standings do NOT include these credits; this is what the standings look like "
+                   "if every bye credit is applied. The commissioners make the official adjustment.")
+        return "\n".join(out)
+
     async def auction_results(self, year=None, team=None, player=None, count=20):
         y = int(year or self.bot["YEAR"])
         d = await self._hist(y, "auctionResults")
@@ -3361,6 +3536,10 @@ HOUSE_RULES = """
   Non-playoff draft order uses potential points, then these same tiebreakers. Playoff GAME ties use
   the playoff-game tiebreakers in the common rule book (total yards, total TDs, longest TD...).
   Never say the tool doesn't show the tiebreaker order.
+- Team-unit byes (rule 4g): when a Team QB/PK/PN's NFL team is on bye, the owner gets that week's
+  average for the position. MFL scores do NOT include it. For any recount / "add the TM averages" /
+  adjusted result or adjusted standings question, call bye_adjusted_scores (one week, or
+  standings=true for the season and playoff picture). Don't hand-add credits or say you can't.
 - Transactions: for any question about pickups, adds, drops, trades or IR moves beyond the last
   few days, or by week range, or "best pickups", use transaction_search (whole season, every season
   since 2014, with_points for points scored). Never say the history only goes back 60 days.
