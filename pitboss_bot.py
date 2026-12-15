@@ -1459,6 +1459,43 @@ async def faab(inter: discord.Interaction, team: Optional[str] = None):
     await send_chunked(inter, f"💵 FAAB / Cap Room — {YEAR}", lines, footer=foot)
 
 
+# ---- /byeaverages ------------------------------------------------------------
+# Rule 4g: a Team QB/PK/PN whose NFL team is on bye gets that week's average for the
+# position = average of every NFL team unit at that position that played (zeros included).
+async def bye_week_averages(week):
+    """(averages {pos: avg}, bye NFL teams, final?) for one NFL week."""
+    players = await mfl.players()
+    sched = await mfl.get("nflSchedule", max_age=600, host=API_HOST, W=str(week))
+    games = as_list((sched.get("nflSchedule") or {}).get("matchup"))
+    playing = {t.get("id") for m in games for t in as_list(m.get("team"))}
+    last_ko = max((int(m.get("kickoff") or 0) for m in games), default=0)
+    final = bool(last_ko) and time.time() > last_ko + 4 * 3600
+    avgs = {}
+    for pos in ("TMQB", "TMPK", "TMPN"):
+        d = await mfl.get("playerScores", max_age=600, W=str(week), POSITION=pos, COUNT="100")
+        vals = [money(x.get("score")) for x in as_list((d.get("playerScores") or {}).get("playerScore"))
+                if players.get(x["id"], {}).get("team") in playing]
+        avgs[pos] = sum(vals) / len(vals) if vals else 0.0
+    units = {p["team"] for p in players.values() if p.get("pos") in ("TMQB", "TMPK", "TMPN")}
+    bye = sorted(units - playing) if playing else []
+    return avgs, bye, final
+
+
+@tree.command(name="byeaverages", description="Rule 4g bye week averages for Team QB / Team K / Team P")
+@app_commands.describe(week="NFL week (leave blank for the current week)")
+async def byeaverages(inter: discord.Interaction, week: app_commands.Range[int, 1, 18] = None):
+    await inter.response.defer()
+    wk = week or await current_week()
+    avgs, bye, final = await bye_week_averages(wk)
+    when = "through Monday Night Football" if final else "so far - final after Monday Night Football"
+    lines = [f"**TMQB** - {avgs['TMQB']:.2f}", f"**TMPK** - {avgs['TMPK']:.2f}", f"**TMPN** - {avgs['TMPN']:.2f}"]
+    e = discord.Embed(title=f"🗓️ Week {wk} bye week averages ({when})",
+                      description="\n".join(lines), color=GOLD, url=LEAGUE_URL)
+    e.set_footer(text=f"NFL teams on bye: {', '.join(bye) or 'none'} · Average of every team unit that "
+                      "played, zeros included (rule 4g).")
+    await inter.followup.send(embed=e)
+
+
 # ---- /capnextyear ------------------------------------------------------------
 @tree.command(name="capnextyear", description="Next season's cap after rollover: 20% raises, IR at 100%, expiring deals off")
 async def capnextyear(inter: discord.Interaction):

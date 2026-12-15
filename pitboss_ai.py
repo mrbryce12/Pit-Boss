@@ -603,6 +603,11 @@ TOOLS = [
      "description": "LIVE game-day scores for every matchup this week (players playing / yet to play); with a "
                     "team, each starter's live points and game status.",
      "input_schema": {"type": "object", "properties": {"team": {"type": "string"}}}},
+    {"name": "bye_week_averages",
+     "description": "The rule 4g bye credit numbers for a week: average score of every NFL Team QB / Team "
+                    "PK / Team PN unit that played (zeros included), plus which NFL teams were on bye. Use "
+                    "for 'what are the team position / bye week averages for week N'.",
+     "input_schema": {"type": "object", "properties": {"week": {"type": "integer"}}}},
     {"name": "bye_adjusted_scores",
      "description": "Rule 4g recount: adds the team-unit bye credit (Team QB / Team PK / Team PN whose NFL "
                     "team is on bye gets that week's average score for the position) where the commissioners "
@@ -3075,6 +3080,31 @@ class Brain:
                 credits[f["id"]] = cr
         return credits, avgs, bye, games
 
+    async def bye_week_averages(self, week=None):
+        """Rule 4g bye credit for the week: average of every NFL team unit at each position that played."""
+        cur, _ = await self._current_week()
+        wk = int(week or cur)
+        players = await self.mfl.players()
+        sched = await self.mfl.get("nflSchedule", max_age=600, host=self.bot["API_HOST"], W=str(wk))
+        games = self.as_list((sched.get("nflSchedule") or {}).get("matchup"))
+        playing = {t.get("id") for m in games for t in self.as_list(m.get("team"))}
+        last_ko = max((int(m.get("kickoff") or 0) for m in games), default=0)
+        final = bool(last_ko) and time.time() > last_ko + 4 * 3600
+        avgs = {}
+        for pos in self.TEAM_UNITS:
+            d = await self.mfl.get("playerScores", max_age=600, W=str(wk), POSITION=pos, COUNT="100")
+            vals = [float(x.get("score") or 0) for x in self.as_list((d.get("playerScores") or {}).get("playerScore"))
+                    if players.get(x["id"], {}).get("team") in playing]
+            avgs[pos] = sum(vals) / len(vals) if vals else 0.0
+        units = {p["team"] for p in players.values() if p.get("pos") in self.TEAM_UNITS}
+        bye = sorted(units - playing) if playing else []
+        head = (f"Week {wk} bye week averages (through Monday Night Football):" if final else
+                f"Week {wk} bye week averages so far (games still to play, final after Monday Night Football):")
+        lines = [head] + [f"{p} - {avgs[p]:.2f}" for p in ("TMQB", "TMPK", "TMPN")]
+        lines.append(f"(NFL teams on bye: {', '.join(bye) or 'none'}. Average of every team unit that played, "
+                     f"zeros included - rule 4g.)")
+        return "\n".join(lines)
+
     async def bye_adjusted_scores(self, week=None, team=None, standings=False, through_week=None,
                                   credits_from_week=None, all_weeks=False):
         self._entered = {}
@@ -3580,6 +3610,13 @@ HOUSE_RULES = """
   Non-playoff draft order uses potential points, then these same tiebreakers. Playoff GAME ties use
   the playoff-game tiebreakers in the common rule book (total yards, total TDs, longest TD...).
   Never say the tool doesn't show the tiebreaker order.
+- Bye week averages: when asked for the team position / TMxx / bye week averages for a week, call
+  bye_week_averages and answer with ONLY its block, in this exact format, nothing before it:
+    Week 14 bye week averages (through Monday Night Football):
+    TMQB - 25.76
+    TMPK - 9.75
+    TMPN - 10.57
+  At most one short line after it (e.g. who's on bye). Don't add matchup impact unless asked.
 - Team-unit byes (rule 4g): when a Team QB/PK/PN's NFL team is on bye, the owner gets that week's
   average for the position. The commissioners enter it after MNF as the bye unit's own score in MFL,
   so COMPLETED weeks already include it in team scores, weekly results and standings: never re-add
@@ -3590,6 +3627,10 @@ HOUSE_RULES = """
   few days, or by week range, or "best pickups", use transaction_search (whole season, every season
   since 2014, with_points for points scored). Never say the history only goes back 60 days.
   For points in any week range use scoring_stats or transaction_search with_points, never season totals.
+- ANSWER FIRST: lead with the direct answer to the exact question, using the numbers, short and
+  clean. Skip preambles, recaps of what you did, and corrections of earlier messages unless asked.
+  If it clearly affects the asker, add ONE short line at the end; they can follow up for detail.
+  Before saying who owns a player or team unit, check it with a tool (team_roster / player_info).
 - Memories: each learned fact has a #number. Pit Boss Trainers can tell you to fix or delete one:
   use fix_memory / delete_memory (trainers only), or save_memory for something new. NEVER say you
   saved, changed or deleted anything unless the tool result in THIS conversation says it happened,
