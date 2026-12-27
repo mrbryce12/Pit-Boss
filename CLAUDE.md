@@ -107,3 +107,7 @@ Base: `{HOST}/{YEAR}/export?TYPE=<type>&L=27743&JSON=1` – public for this leag
 - Test changes by running the "Pit Boss" workflow manually (Actions → Run workflow) or restarting `start_pitboss.bat`.
 - When adding a command, register it with `@tree.command` in `pitboss_bot.py`; commands sync to each server on startup.
 - Update `TODO.md` and this file when something ships or the setup changes.
+
+## Upgrade from the Villains bots (Dec 2026, brief: `Villains Bots/PitBoss_Upgrade_Brief.md`)
+- Stage 1 (done): `start_pitboss.bat` installs only MISSING packages (no `--upgrade`) - Pit Boss, Ultron and Florio share one Python. Update libraries by hand with all bots stopped: `py -m pip install --upgrade -r requirements.txt`.
+- Stage 2 (done): reliability fixes in `pitboss_ai.py` - `message_extras()` reads attachments (.txt/.md/.csv/.json/.log/.rtf/.docx up to 20k chars), forwards and embeds in the new message, reply chain and recent context; recent channel messages are marked BACKGROUND ONLY; `COMMISSIONER_ROLE` / `ROLES_TO_KNOW` + `role_holders_text()` feed a live "Server roles" line; `league_rules.md` commissioner notes go into every prompt; house rules for aliases (never @username), no source-citing, stay on the question, the one-line unasked warning, can't change himself, "who's better"; `/teach` member + team pickers, `/approve` / `/forget` memory autocomplete. `mfl.teams()` and `mfl.rosters()` cache 60 s (was 24 h / 5 min) so renames show quickly. Persona untouched.

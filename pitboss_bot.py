@@ -95,7 +95,7 @@ class MFL:
         raise last_err
 
     async def teams(self):
-        d = await self.get("league", max_age=86400)
+        d = await self.get("league", max_age=60)    # team names: fresh (renames show within a minute)
         # Some owners style their team name with HTML (e.g. <font color=...>);
         # strip the tags so Discord shows plain text.
         return {f["id"]: re.sub(r"<[^>]+>", "", f.get("name", f["id"])).strip() or f["id"]
@@ -113,7 +113,7 @@ class MFL:
         return out
 
     async def rosters(self):
-        d = await self.get("rosters", max_age=300)
+        d = await self.get("rosters", max_age=60)
         return as_list(d["rosters"]["franchise"])
 
     async def owners(self):

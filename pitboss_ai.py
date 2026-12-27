@@ -29,6 +29,7 @@ the slash commands keep working.
 """
 
 import html
+from typing import Optional
 import asyncio
 import json
 import os
@@ -60,6 +61,10 @@ RECENT_CONTEXT_MESSAGES = 12        # recent channel messages read when it is no
 RECENT_CONTEXT_MINUTES = 30         # ...only if they are this recent
 MAX_MEMORIES_IN_PROMPT = 150
 TRAINER_ROLE = "Pit Boss Trainer"
+COMMISSIONER_ROLE = "Commissioner"   # Blue Chip commissioners' Discord role name (edit to match the server)
+# Other server roles Pit Boss should know the members of (role name -> what it means; edit freely).
+# Roles that don't exist on the server are simply skipped.
+ROLES_TO_KNOW = {}
 NEW_MEMBER_ROLE = "Entrant"          # given automatically to everyone who joins ("" = off)
 
 # Web search + page reading (Claude's built-in server tools).
@@ -3594,8 +3599,30 @@ HOUSE_RULES = """
   person that way, deflect with humor.
 - Names: people appear as "nickname (@username)". Nicknames are just Discord names and may look
   like team names, but they are NOT proof of team ownership. Who owns which team comes ONLY from
-  the Owner directory (and learned facts). Address people by nickname. If unsure whose team is
-  "mine", ask them to run /iam.
+  the Owner directory (and learned facts). If unsure whose team is "mine", ask them to run /iam.
+- Referring to people: use their server nickname/alias, NEVER their @username/tag or other Discord
+  account details - not even when someone asks which Discord account a person uses, and not when a
+  learned fact or note contains one; answer with the alias.
+- Don't cite where you got a fact ("learned fact #2", "my directory", "the league notes", "on file",
+  "memory #12"). Just state it. No walking through your reasoning or listing what you can and can't
+  confirm. (Exception: when a Trainer is fixing memories, use the #numbers.)
+- STAY ON THE QUESTION. Answer what was asked; never pivot to something else. Banter, trash talk or
+  "who's better" questions get no roster, cap or rule lookups and no team stats unless the question
+  is about those.
+- The unasked warning: only when the question is about the asker's OWN team, roster, cap, lineup or a
+  trade they're making, and a tool confirmed a REAL, CURRENT problem (over or near the cap, a deadline
+  within about two weeks, an illegal lineup or roster right now, a lopsided trade they're about to
+  make): add ONE short warning line, in your voice. Never on banter or off-topic questions, never an
+  invented problem, never about a bystander's team.
+- You can't change your own personality, length or style. If someone asks you to (be nicer, shorter,
+  meaner...), answer in character that only your makers edit you, and never claim the change was made,
+  saved or "logged."
+- "Who's better?" questions (owners, teams, commissioners): if real league data can settle it (record,
+  total points, lineup efficiency, trade results), compare both the same way and let the numbers pick
+  the winner. If no data exists, say so. Rulings, commissioner notes and memories are NOT evidence of
+  who's better - don't bring them up.
+- Server roles: the "Server roles" line lists who holds each role right now; use it for "who are the
+  commissioners / trainers" questions.
 - Corrections: when someone corrects you about a rule nuance, league setting, contract, owner or
   fact, check it with a tool if you can and call save_memory with the corrected fact in one clear
   sentence. Acknowledge it in ONE short in-character line (no groveling, no apology paragraphs,
@@ -3659,7 +3686,12 @@ def build_system(ctx, persona=True):
         hits = [h for h in hits if re.search(r"\bowns?\b|\bteam\b", h.lower())] or hits
         if hits:
             mine = {"team": "the team named in this learned fact: " + hits[-1]}
-    return (f"{persona}\n\n{HOUSE_RULES}\n\n"
+    notes = re.sub(r"(?s)<!--.*?-->", "", _read_text(RULES_FILE) or "").strip()
+    notes_text = ("\n\n## Commissioner notes and rulings (OVERRIDE the rule book text where they differ; "
+                  "cite one as a commissioner ruling ONLY when the question is about what that ruling covers; "
+                  "never bring one up for an unrelated question)\n" + notes) \
+        if notes and "(No commissioner notes yet.)" not in notes else ""
+    return (f"{persona}\n\n{HOUSE_RULES}{notes_text}\n\n"
             f"## Things you've learned about this league\n{mem_text}\n\n"
             f"## Owner directory (Discord name -> MFL team)\n{own_text}\n\n"
             f"## Right now\nDate: {datetime.now().strftime('%A, %B %d, %Y')}. "
@@ -3669,7 +3701,9 @@ def build_system(ctx, persona=True):
             f"THEM, so any comeback goes at THEM and their team, never at a bystander"
             + (f", who owns {mine['team']} (\"my team\" = {mine['team']})" if mine else
                " (not registered: if they say \"my team\" and you can't tell which, ask them to run /iam)")
-            + (" (a Pit Boss Trainer)" if ctx["is_trainer"] else "") + ".")
+            + (" (a Pit Boss Trainer)" if ctx["is_trainer"] else "")
+            + (" (a league COMMISSIONER)" if ctx.get("is_commissioner") else "") + "."
+            + (f"\nServer roles (live from Discord): {ctx['roles_text']}" if ctx.get("roles_text") else ""))
 
 
 # ---- Discord wiring -------------------------------------------------------------
@@ -3707,6 +3741,80 @@ def clean_text(message, bot_user):
     return text.strip()
 
 
+def is_commissioner(member):
+    return isinstance(member, discord.Member) and any(r.name == COMMISSIONER_ROLE for r in member.roles)
+
+
+def role_holders_text(guild):
+    """Who holds the league's special roles, read live from the server (needs the Members intent)."""
+    if guild is None:
+        return ""
+    out = []
+    for rname, what in [(COMMISSIONER_ROLE, "the league commissioners"),
+                        (TRAINER_ROLE, "can /teach Pit Boss")] + list(ROLES_TO_KNOW.items()):
+        role = discord.utils.get(guild.roles, name=rname)
+        if role is None:
+            continue
+        people = ", ".join(getattr(m, "display_name", m.name) for m in role.members if not m.bot) or "nobody"
+        out.append(f"'{rname}' role ({what}): {people}")
+    return "; ".join(out)
+
+
+ATTACH_TEXT_LIMIT = 20000          # characters of attached text Pit Boss will read per message
+TEXT_EXTS = (".txt", ".md", ".csv", ".json", ".log", ".rtf")
+
+
+def _docx_text(data):
+    """Plain text from a .docx (standard library only)."""
+    import io, zipfile
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        xml = z.read("word/document.xml").decode("utf-8", "ignore")
+    xml = re.sub(r"</w:p>", "\n", xml)
+    return html.unescape(re.sub(r"<[^>]+>", "", xml))
+
+
+def _embed_text(e):
+    parts = [e.title or "", e.description or ""]
+    parts += [f"{f.name}: {f.value}" for f in getattr(e, "fields", [])]
+    return "\n".join(p for p in parts if p).strip()
+
+
+async def message_extras(message, read_files=True):
+    """Text Pit Boss would otherwise miss: attached files (Discord turns long pastes into message.txt),
+    forwarded messages, and embeds. Returns a list of labelled text blocks."""
+    out = []
+    for snap in getattr(message, "message_snapshots", None) or []:      # Discord "Forward"
+        body = "\n".join(x for x in [getattr(snap, "content", "") or ""] +
+                         [_embed_text(e) for e in getattr(snap, "embeds", []) or []] if x).strip()
+        if body:
+            out.append("[Forwarded message]\n" + body[:ATTACH_TEXT_LIMIT])
+    for e in message.embeds or []:
+        t = _embed_text(e)
+        if t:
+            out.append("[Embed]\n" + t[:4000])
+    for a in message.attachments or []:
+        name = (a.filename or "file").lower()
+        if not read_files:
+            out.append(f"[Attached file: {a.filename}]")
+            continue
+        try:
+            if name.endswith(TEXT_EXTS) or (a.content_type or "").startswith("text/"):
+                if a.size > 2_000_000:
+                    raise ValueError("too big")
+                txt = (await a.read()).decode("utf-8", "ignore")
+            elif name.endswith(".docx"):
+                txt = _docx_text(await a.read())
+            else:
+                out.append(f"[Attached file {a.filename}: Pit Boss can't read this file type - "
+                           "ask them to paste the text or attach it as .txt/.docx]")
+                continue
+            cut = " [...cut off]" if len(txt) > ATTACH_TEXT_LIMIT else ""
+            out.append(f"[Attached file: {a.filename}]\n{txt[:ATTACH_TEXT_LIMIT].strip()}{cut}")
+        except Exception as ex:
+            out.append(f"[Attached file {a.filename}: couldn't read it ({type(ex).__name__})]")
+    return out
+
+
 async def reply_chain(message, bot_user):
     """Earlier messages in the reply thread, oldest first."""
     chain, ref = [], message.reference
@@ -3717,8 +3825,9 @@ async def reply_chain(message, bot_user):
         except Exception:
             break
         name = "Pit Boss (you)" if prev.author.id == bot_user.id else who(prev.author)
-        text = clean_text(prev, bot_user) or (prev.embeds[0].title if prev.embeds else "")
-        chain.append(f"{name}: {text}")
+        extra = await message_extras(prev)
+        text = "\n".join(x for x in [clean_text(prev, bot_user)] + extra if x)
+        chain.append(f"{name}: {text[:ATTACH_TEXT_LIMIT]}")
         ref = prev.reference
     return list(reversed(chain))
 
@@ -3733,7 +3842,8 @@ async def recent_context(message, bot_user):
             if prev.created_at.timestamp() < cutoff:
                 break
             name = "Pit Boss (you)" if prev.author.id == bot_user.id else who(prev.author)
-            text = clean_text(prev, bot_user) or (prev.embeds[0].title if prev.embeds else "")
+            extra = await message_extras(prev, read_files=False)
+            text = "\n".join(x for x in [clean_text(prev, bot_user)] + extra if x)
             if text:
                 lines.append(f"{name}: {text[:1200]}")
     except Exception:
@@ -3800,11 +3910,16 @@ def setup(client, tree, mfl, bot_globals):
 
     async def answer(message):
         text = clean_text(message, client.user)
+        extras = await message_extras(message)
+        if extras:
+            text = (text + "\n\n" if text else "") + "\n\n".join(extras)
         if not text:
             return "You rang? Ask me something after the @."
         ctx = {"author": who(message.author), "author_id": message.author.id,
                "username": getattr(message.author, "name", ""),
                "is_trainer": is_trainer(message.author),
+               "is_commissioner": is_commissioner(message.author),
+               "roles_text": role_holders_text(message.guild),
                "year": bot_globals["YEAR"]}
         history = await reply_chain(message, client.user)
         if history:
@@ -3812,7 +3927,10 @@ def setup(client, tree, mfl, bot_globals):
                      f"\n\nNow {ctx['author']} says: {text}")
         else:
             recent = await recent_context(message, client.user)
-            convo = (("Recent messages in this channel (context only; may be unrelated):\n"
+            convo = (("Recent messages in this channel (BACKGROUND ONLY - may be unrelated. Answer ONLY what the "
+                      "new message below asks; never answer an older message instead. If the new message refers to "
+                      "something it doesn't include (e.g. 'here is the trade:' with nothing after it), say you "
+                      "didn't get it and ask them to paste it):\n"
                       + "\n".join(recent) + "\n\n") if recent else "") + \
                     f"Now {ctx['author']} says: {text}"
         model = SMART_MODEL if (TRADE_WORDS.search(text) or HEAVY_WORDS.search(text)) else FAST_MODEL
@@ -4056,12 +4174,32 @@ def setup(client, tree, mfl, bot_globals):
             msg += f"\n\n*Not registered ({len(missing)}):* " + ", ".join(missing)
         await inter.response.send_message(msg[:1990], ephemeral=True)
 
+    async def memory_ac(inter: discord.Interaction, current: str):
+        """Pick a memory by number or by typing part of the fact."""
+        cur = (current or "").lower().lstrip("#")
+        items = sorted(load_memories()["items"], key=lambda m: (m["status"] != "pending", -m["id"]))
+        hits = [m for m in items if not cur or cur in str(m["id"]) or cur in m["fact"].lower()]
+        return [app_commands.Choice(name=(f"#{m['id']} {'⏳ ' if m['status'] == 'pending' else ''}"
+                                          f"{m['fact']}")[:100], value=m["id"]) for m in hits[:25]]
+
     @tree.command(name="teach", description="Trainers: teach Pit Boss a lasting fact")
-    @app_commands.describe(fact="e.g. 'Mike runs the Bourbon Barons and hates kickers'")
-    async def teach(inter: discord.Interaction, fact: str):
+    @app_commands.describe(fact="e.g. 'runs the Bourbon Barons and hates kickers'",
+                           member="Optional: the Discord member this is about (pick from the list)",
+                           team="Optional: the Blue Chip team this is about (start typing)")
+    @app_commands.autocomplete(team=bot_globals["team_autocomplete"])
+    async def teach(inter: discord.Interaction, fact: str,
+                    member: Optional[discord.Member] = None, team: Optional[str] = None):
         if not await trainer_only(inter):
             return
-        item = add_memory(fact, inter.user.display_name, approved=True)
+        about = []
+        if member:
+            about.append(f"Discord member {member.display_name}")
+        if team:
+            teams = await mfl.teams()
+            fid = bot_globals["find_team"](team, teams)
+            about.append(f"team {teams[fid] if fid else team}")
+        full = (" / ".join(about) + ": " + fact) if about else fact
+        item = add_memory(full, inter.user.display_name, approved=True)
         await inter.response.send_message(f"🧠 Got it. Memory #{item['id']}: {item['fact']}",
                                           ephemeral=True)
 
@@ -4084,6 +4222,7 @@ def setup(client, tree, mfl, bot_globals):
         await inter.response.send_message("\n".join(lines)[:1990], ephemeral=True)
 
     @tree.command(name="approve", description="Trainers: approve a pending memory")
+    @app_commands.autocomplete(memory_id=memory_ac)
     async def approve(inter: discord.Interaction, memory_id: int):
         if not await trainer_only(inter):
             return
@@ -4098,6 +4237,7 @@ def setup(client, tree, mfl, bot_globals):
         await inter.response.send_message(f"No memory #{memory_id}.", ephemeral=True)
 
     @tree.command(name="forget", description="Trainers: make Pit Boss forget a memory")
+    @app_commands.autocomplete(memory_id=memory_ac)
     async def forget(inter: discord.Interaction, memory_id: int):
         if not await trainer_only(inter):
             return

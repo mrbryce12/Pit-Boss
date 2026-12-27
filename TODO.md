@@ -43,3 +43,12 @@ Status key: ⬜ to do · 🔄 in progress · ✅ done
 | 18 | Rules mastery: make sure Pit Boss fully knows both rule books and how to apply/interpret them | ⬜ | Build a rules test set (tricky questions with known answers: cap, contracts, tags, holdouts, IR/taxi, vetoes, tiebreakers, draft, conflicts between books), run it, fix gaps with commissioner notes / memories / code, re-test. |
 | 19 | Calculation mastery: verify every cap/contract calculation | ⬜ | Hand-check each calculator against real league cases and the official sheets: cap number & room (this season / next season rollover), 20% escalation, cap +5%, IR/taxi %, dead money from cuts (rule 8i), franchise / exclusive / transition tag prices, holdout Stage 1/2 salaries, extensions, rookie salaries, trade total-owed math. Compare with the commissioner's Holdout & Tag sheet and cap tracker; fix differences; keep the test cases in the repo. |
 | 20 | Trade Desk voice channel | ⬜ | A voice channel owners can reserve or lock to just the people in a trade to work it out live. Ideas: `/tradedesk @owner1 @owner2 [minutes]` makes a private temporary voice channel (or locks a shared "Trade Desk" channel) for only those owners + commissioners, posts who has it and until when, and frees/deletes it when empty or time is up. Needs Manage Channels permission. |
+
+## Villains-bot upgrade (brief: Villains Bots/PitBoss_Upgrade_Brief.md)
+- ✅ Stage 1: start-script fix (no pip --upgrade on start)
+- ✅ Stage 2: chat reliability fixes (attachments, stay on question, roles, aliases, notes in prompt, pickers, fresh team names)
+- ⬜ Stage 3: cut_cost + extension_price calculators, re-verify holdout/tag/cap calculators, Blue Chip rules test set
+- ⬜ Stage 4: season points under Blue Chip scoring + simulate_season (check vs MFL playerScores)
+- ⬜ Stage 5: review Mike's Blue Chip dynasty workbook -> Values/Params CSVs -> trade grades
+- ⬜ Stage 6: AI takes + grades in the transaction feed (needs GitHub secret ANTHROPIC_API_KEY)
+- ⬜ Stage 7 (optional): leadership-channel commissioner checks
