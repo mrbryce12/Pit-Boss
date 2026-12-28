@@ -61,7 +61,7 @@ RECENT_CONTEXT_MESSAGES = 12        # recent channel messages read when it is no
 RECENT_CONTEXT_MINUTES = 30         # ...only if they are this recent
 MAX_MEMORIES_IN_PROMPT = 150
 TRAINER_ROLE = "Pit Boss Trainer"
-COMMISSIONER_ROLE = "Commissioner"   # Blue Chip commissioners' Discord role name (edit to match the server)
+COMMISSIONER_ROLE = "Commish"        # Blue Chip commissioners' Discord role name (edit to match the server)
 # Other server roles Pit Boss should know the members of (role name -> what it means; edit freely).
 # Roles that don't exist on the server are simply skipped.
 ROLES_TO_KNOW = {}
@@ -88,10 +88,37 @@ WEB_ALLOWED_DOMAINS = [
 ]
 SALARY_ESCALATION = 0.20            # league rollover: player salaries grow 20% a year (rule book 9k)
 CAP_ESCALATION = 0.05               # league rollover: the salary cap grows 5% every April 1 (rule 8d)
+SALARY_FLOOR_PCT = 0.80             # rule 8l: 80% of the cap, from the end of the FA auction to Week 1
+# Rule 8i: a cut player's salary counts 100% this year; next year this share, by years remaining at the cut.
+DEAD_CAP_NEXT_YEAR = {1: 0.0, 2: 0.40, 3: 0.60, 4: 0.80, 5: 1.00}
+# Rule 9p: minimum salary after an extension.
+EXTENSION_MIN = {"TMQB": 20, "RB": 20, "WR": 20, "TE": 20, "DE": 20, "LB": 20, "S": 20,
+                 "DT": 10, "CB": 10, "TMPK": 10, "TMPN": 10}
 # Rule book tiers (section 10 tags, section 12 holdouts): how many highest-paid players
 # at each position are averaged. Team QB/PK/PN = TMQB/TMPK/TMPN in MFL.
 _F = {"TMQB": 10, "TE": 10, "DT": 10, "TMPK": 10, "TMPN": 10,
       "RB": 15, "DE": 15, "CB": 15, "S": 15, "WR": 20, "LB": 20}
+def contract_years_left(entry):
+    """Years remaining INCLUDING this season. MFL shows 0 or 1 for a contract in its final year (rule 9m)."""
+    txt = str((entry or {}).get("contractInfo", "")).strip()
+    return max(1, int(txt)) if txt.isdigit() else 1
+
+
+def next_year_dead_money(adjustments):
+    """{franchise_id: dead cap carried into NEXT season} from this season's cuts (rule 8i).
+    MFL writes each cut into salaryAdjustments as 'Dropped NAME (Salary: $X, Years Remaining: N, ...)'."""
+    out = {}
+    for a in adjustments or []:
+        m = re.search(r"Salary:\s*\$([\d,.]+),\s*Years Remaining:\s*(\d+)", str(a.get("description") or ""))
+        if not m:
+            continue
+        sal, left = float(m.group(1).replace(",", "")), max(1, int(m.group(2)))
+        hit = round(sal * DEAD_CAP_NEXT_YEAR.get(min(left, 5), 0.0), 2)
+        if hit:
+            out[a.get("franchise_id")] = round(out.get(a.get("franchise_id"), 0.0) + hit, 2)
+    return out
+
+
 TAG_TIERS = {
     "franchise": dict(_F),                                   # 10a.6 (exclusive 10c.5 uses the same)
     "transition": {k: v * 2 for k, v in _F.items()},         # 10b.5: top 20 / 30 / 40
@@ -409,6 +436,21 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "kind": {"type": "string", "enum": ["all", "franchise", "transition", "holdout"]},
          "position": {"type": "string", "description": "Optional: RB, WR, TE, DE, DT, LB, CB, S, QB, PK, PN"}}}},
+    {"name": "cut_cost",
+     "description": "Dead cap for cutting a player (rule 8h-k), computed in code: 100% of salary this cap year, "
+                    "next cap year 0/40/60/80/100% for 1/2/3/4/5 years remaining. Give a player name, OR salary + "
+                    "years_left for a hypothetical. Handles taxi cuts (free), IR, holdouts and team units.",
+     "input_schema": {"type": "object", "properties": {
+         "player": {"type": "string"}, "salary": {"type": "number"},
+         "years_left": {"type": "integer"}}}},
+    {"name": "extension_price",
+     "description": "Contract extension math (rule 9l-u), computed in code: new salary = current x 1.20 (at least "
+                    "the position minimum: $20 QB/RB/WR/TE/DE/LB/S, $10 DT/CB/K/P), starting this year, then +20% "
+                    "each year, for 1-5 year lengths, plus eligibility flags. Player name, OR salary + position.",
+     "input_schema": {"type": "object", "properties": {
+         "player": {"type": "string"}, "salary": {"type": "number"},
+         "years": {"type": "integer", "description": "Contract length 1-5 (default: show all)"},
+         "position": {"type": "string"}}}},
     {"name": "tag_price",
      "description": "Exact franchise, exclusive and transition tag prices for a player per rule 10, "
                     "with eligibility (contract must expire April 1) and the 3-year salaries.",
@@ -609,12 +651,12 @@ TOOLS = [
                     "team, each starter's live points and game status.",
      "input_schema": {"type": "object", "properties": {"team": {"type": "string"}}}},
     {"name": "bye_week_averages",
-     "description": "The rule 4g bye credit numbers for a week: average score of every NFL Team QB / Team "
+     "description": "The rule 3g bye credit numbers for a week: average score of every NFL Team QB / Team "
                     "PK / Team PN unit that played (zeros included), plus which NFL teams were on bye. Use "
                     "for 'what are the team position / bye week averages for week N'.",
      "input_schema": {"type": "object", "properties": {"week": {"type": "integer"}}}},
     {"name": "bye_adjusted_scores",
-     "description": "Rule 4g recount: adds the team-unit bye credit (Team QB / Team PK / Team PN whose NFL "
+     "description": "Rule 3g recount: adds the team-unit bye credit (Team QB / Team PK / Team PN whose NFL "
                     "team is on bye gets that week's average score for the position) where the commissioners "
                     "HAVEN'T entered it yet. Past weeks already have it: the commissioners type the credit in as "
                     "the bye unit's MFL score, so it's in the team score and standings. "
@@ -1058,14 +1100,15 @@ class Brain:
         counted = sum(r[3] * (taxi_pct if r[2] == "TAXI_SQUAD" else
                               ir_pct if r[2] == "INJURED_RESERVE" else 1.0) for r in keep)
         dead = 0.0
-        if not next_season:
-            try:
-                adj = await self.mfl.get("salaryAdjustments", max_age=600)
-                dead = sum(money(a.get("amount")) for a in self.as_list(
-                    (adj.get("salaryAdjustments") or {}).get("salaryAdjustment"))
-                    if a.get("franchise_id") == fid)
-            except Exception:
-                pass
+        try:
+            adj = self.as_list(((await self.mfl.get("salaryAdjustments", max_age=600))
+                                .get("salaryAdjustments") or {}).get("salaryAdjustment"))
+            if next_season:            # rule 8i: this year's cuts carry 40-100% into next year
+                dead = next_year_dead_money(adj).get(fid, 0.0)
+            else:
+                dead = sum(money(a.get("amount")) for a in adj if a.get("franchise_id") == fid)
+        except Exception:
+            pass
         total = counted + dead
         keep.sort(key=lambda r: -r[3])
         season = (f"NEXT SEASON ({int(self.bot['YEAR']) + 1}) after rollover: salaries +"
@@ -1075,10 +1118,15 @@ class Brain:
                  f"{teams[fid]} - players with {floor}+ years remaining: {len(keep)} players",
                  f"Raw salary total: ${full:,.2f}",
                  f"Cap number (taxi counted at {taxi_pct:.0%}, IR at {ir_pct:.0%}){rule_note}"
-                 + ("" if next_season else f" + dead money ${dead:,.2f}") + f": ${total:,.2f}",
+                 + (f" + dead money carried over from this year's cuts ${dead:,.2f} (rule 8i)" if next_season
+                    else f" + dead money ${dead:,.2f}") + f": ${total:,.2f}",
                  f"Salary cap: ${cap:,.2f} -> cap room ${cap - total:,.2f}"
-                 + (f" (this season's cap +{CAP_ESCALATION:.0%}; next season's dead money not known)"
-                    if next_season else "")]
+                 + (f" (this season's cap +{CAP_ESCALATION:.0%}; cuts made after today would add more)"
+                    if next_season else ""),
+                 f"Salary floor (rule 8l, from the end of the FA auction to Week 1): {SALARY_FLOOR_PCT:.0%} of the "
+                 f"cap = ${cap * SALARY_FLOOR_PCT:,.2f} -> " + (f"${total - cap * SALARY_FLOOR_PCT:,.2f} above it"
+                 if total >= cap * SALARY_FLOOR_PCT else f"${cap * SALARY_FLOOR_PCT - total:,.2f} BELOW it")
+                 + " (assumes dead money counts toward the floor)"]
         if next_season:
             lines.append(f"Contracts expiring at rollover (off the books): {len(expired)} players "
                          f"(would have been ${sum(r[3] for r in expired):,.2f})")
@@ -1464,6 +1512,131 @@ class Brain:
                              + (f" (only {cnt} rostered)" if cnt < n else ""))
         return "\n".join(lines)
 
+    # -- Contract calculators: cut cost (rule 8h-k) and extension price (rule 9l-u) --
+    async def _contract_of(self, player):
+        """(name, pos, roster entry or None, team name or None) for the best-matching player."""
+        players = await self.mfl.players()
+        owners = await self.mfl.owners()
+        words = (player or "").lower().replace(".", "").split()
+        hits = [pid for pid, p in players.items()
+                if words and all(w in p["name"].lower().replace(".", "") for w in words)]
+        hits = [h for h in hits if h in owners] or hits
+        if not hits:
+            return None
+        pid = hits[0]
+        p = players[pid]
+        teams = await self.mfl.teams()
+        fid, e = owners.get(pid, (None, None))
+        return p["name"], p["pos"], e, teams.get(fid) if fid else None
+
+    async def cut_cost(self, player=None, salary=None, years_left=None):
+        money = lambda x: float(str(x or 0).replace("$", "").replace(",", "") or 0)
+        who, notes = "Hypothetical player", []
+        if player:
+            c = await self._contract_of(player)
+            if not c:
+                return f"No player matches '{player}'."
+            name, pos, e, team = c
+            if not e:
+                return f"{name} isn't on a Blue Chip roster, so there's nothing to cut."
+            who = f"{name} ({pos}, {team})"
+            salary = money(e.get("salary"))
+            years_left = contract_years_left(e)
+            note = str(e.get("contractStatus") or "")
+            if e.get("status") == "TAXI_SQUAD":
+                return (f"{who} is on the Dynasty Taxi Squad: cutting him costs NO cap penalty (rule 11h). "
+                        f"He then sits a one-week embargo, can only be signed through a blind-bid waiver run, "
+                        f"and your team can't claim him in the first BB run after the embargo.")
+            if e.get("status") == "INJURED_RESERVE":
+                notes.append(f"He's on IR, where he counts 25% (${salary * 0.25:,.2f}); once cut, the full "
+                             f"100% (${salary:,.2f}) hits this year's cap")
+            if pos in ("TMQB", "TMPK", "TMPN"):
+                notes.append("he's a team unit: the lineup needs one, so have a replacement ready")
+            if re.search(r"S1\s*HO|stage\s*1", note, re.I):
+                notes.append("Stage 1 holdout: cut before April 1 = penalty on the ORIGINAL contract; after "
+                             "April 1 the holdout salary applies (12f)")
+            if re.search(r"S2\s*HO|stage\s*2", note, re.I):
+                notes.append("Stage 2 holdout: waiving him by April 1 costs NO cap penalty (12i.3)")
+        if salary is None or years_left is None:
+            return "Need a player on a roster, or both salary and years_left."
+        y = max(1, min(int(years_left), 5))
+        nxt = DEAD_CAP_NEXT_YEAR.get(y, 0.0)
+        a, b = round(salary, 2), round(salary * nxt, 2)
+        out = (f"Cut cost (rule 8h-j) for {who}: salary ${salary:,.2f}, {y} yr remaining -> this cap year "
+               f"${a:,.2f} (100%), next cap year ${b:,.2f} ({nxt:.0%}), then nothing. Total ${a + b:,.2f}. "
+               f"A cut player doesn't get the 20% raise (8k). No penalty for retired players (13a), players "
+               f"suspended 8+ games (13i) or deceased players (13g).")
+        if notes:
+            out += " Notes: " + "; ".join(notes) + "."
+        return out
+
+    async def extension_price(self, player=None, salary=None, years=None, position=None):
+        money = lambda x: float(str(x or 0).replace("$", "").replace(",", "") or 0)
+        who, flags, pos = "Hypothetical player", [], self._pos_key(position) if position else None
+        if player:
+            c = await self._contract_of(player)
+            if not c:
+                return f"No player matches '{player}'."
+            name, pos, e, team = c
+            if not e:
+                return f"{name} isn't on a Blue Chip roster."
+            who = f"{name} ({pos}, {team})"
+            salary = money(e.get("salary"))
+            note = str(e.get("contractStatus") or "")
+            left = contract_years_left(e)
+            if re.search(r"exclusive|transition", note, re.I):
+                flags.append(f"contract note '{note.strip()}': transition/exclusive-tagged players can't be "
+                             f"extended - they go to free agency when the deal ends (10b.4 / 10c.4)")
+            if re.search(r"exten", note, re.I):
+                flags.append(f"contract note '{note.strip()}': a player can be extended only once before "
+                             f"testing free agency (9n)")
+            if re.search(r"S1\s*HO|stage\s*1", note, re.I):
+                flags.append("Stage 1 holdout: he stays a holdout unless year 1 of the extension equals his "
+                             "position's tier average (12g)")
+            if e.get("status") == "TAXI_SQUAD":
+                flags.append("on the Taxi Squad: extending him promotes him to the active roster (9u); within "
+                             "48 h of activation any DTS player can be extended (11j)")
+            # Rules 9l/9m + 19a.4: ANY player in his final contract year (rookie deal or auction signing) can be
+            # extended after the new-year rollover until August 31 - unless he was already extended once (9n)
+            # or is transition/exclusive tagged (10b.4/10c.4). After Aug 31 only 9f/11j DTS-activation windows.
+            extended = bool(re.search(r"exten", note, re.I))
+            tagged_out = bool(re.search(r"exclusive|transition", note, re.I))
+            if left <= 1 and not (extended or tagged_out):
+                flags.append("FINAL contract year: extendable for 1-5 years after the new-year rollover until "
+                             "August 31 (9m, 19a.4) - rookie deal or auction signing. After Aug 31 he can't be "
+                             "extended (except within 24-48 h of a taxi activation, 9f/11j)")
+            elif left == 2 and not (extended or tagged_out):
+                wait_base = max(round(salary * (1 + SALARY_ESCALATION) ** 2, 2), EXTENSION_MIN.get(pos, 20))
+                wn = max(1, min(int(years or 3), 5))
+                wpath = [round(wait_base * (1 + SALARY_ESCALATION) ** k, 2) for k in range(wn)]
+                flags.append(f"2 years left: owners often wait until after the rollover, when he's in his final year "
+                             f"and still extendable 1-5 years (until Aug 31). Waiting: rollover +20% -> "
+                             f"${salary * 1.2:,.2f}, then the extension +20% -> ${wait_base:,.2f} as the new year's "
+                             f"salary, then +20% a year; e.g. {wn} yr after the rollover: "
+                             + ", ".join(f"${x:,.2f}" for x in wpath) + f" (total ${sum(wpath):,.2f}). "
+                             f"Extending earlier starts from today's ${salary:,.2f} instead (cheaper, but the window "
+                             f"opens only after Week 17)")
+        if salary is None:
+            return "Need a player on a roster, or a salary (and position for the minimum)."
+        minimum = EXTENSION_MIN.get(pos, 20) if pos else None
+        raised = round(salary * (1 + SALARY_ESCALATION), 2)
+        base = max(raised, minimum or 0)
+        lens = [int(years)] if years else [1, 2, 3, 4, 5]
+        rows = []
+        for n in lens:
+            n = max(1, min(n, 5))
+            path = [round(base * (1 + SALARY_ESCALATION) ** k, 2) for k in range(n)]
+            rows.append(f"- {n} yr: " + ", ".join(f"${x:,.2f}" for x in path) + f" (total ${sum(path):,.2f})")
+        min_txt = (f" -> raised to the ${minimum} {pos} minimum (9p)" if minimum and raised < minimum else "")
+        return (f"Extension price (rule 9o-p) for {who}: current ${salary:,.2f} x 1.20 = ${raised:,.2f}{min_txt}. "
+                f"New salary ${base:,.2f} starts THIS year (the 'double hit'), then +20% each April 1. Owners may "
+                f"set a higher salary, never lower:\n" + "\n".join(rows)
+                + (f"\nMinimums (9p): $20 QB/RB/WR/TE/DE/LB/S, $10 DT/CB/K/P." if not pos else "")
+                + "\nWindow: from the holdout announcement after Week 17 through the start of Week 5 games (9l); "
+                  "final-year rookie deals until Aug 31 (9m). Closed during the season (Weeks 5-17). "
+                  "Post 'Extend player X to Z years' on the message board (9q)."
+                + ("\nFlags: " + "; ".join(flags) if flags else ""))
+
     async def tag_price(self, player):
         rows = await self._league_salaries()
         words = player.lower().split()
@@ -1481,8 +1654,9 @@ class Brain:
             fr1 = round(f_avg, 2)
             ex1 = round(max(e_avg, raise20), 2)
             tr1 = round(max(t_avg, raise20), 2)
-            eligible = str(r["left"]).strip() == "1"
+            eligible = str(r["left"]).strip() in ("0", "1")
             tagged_before = r["note"].lower().count("franchise tag")
+            no_tag = re.search(r"exclusive|transition", r["note"], re.I)
             lines = [f"{r['name']} ({r['pos']} {r['nfl']}) - {teams.get(r['fid'], r['fid'])}, "
                      f"salary ${r['salary']:,.2f}, {r['left']} yr left"
                      + (f", note: {r['note']}" if r['note'] else ""),
@@ -1501,6 +1675,9 @@ class Brain:
             if tagged_before:
                 lines.append(f"CHECK: contract notes mention a franchise tag {tagged_before}x - a player "
                              "can only be franchise tagged twice (10a.13).")
+            if no_tag:
+                lines.append(f"CHECK: contract note '{r['note']}' - an exclusive-tagged player can't get ANY tag "
+                             "the next season (10c.4); a transition-tagged player can't get the franchise tag (10b.4).")
             out.append("\n".join(lines))
         out.append("Tiers use current salaries, which are the 'prior year' salaries at the April 1 "
                    "rollover. Final numbers can shift if salaries change before then.")
@@ -1514,7 +1691,7 @@ class Brain:
             fid, _ = await self._team_id(team)
             if not fid:
                 return f"No team matches '{team}'."
-        expiring = [r for r in rows if str(r["left"]).strip() == "1"
+        expiring = [r for r in rows if str(r["left"]).strip() in ("0", "1")
                     and (not fid or r["fid"] == fid)
                     and (not position or self._pos_key(r["pos"]) == self._pos_key(position))]
         if not expiring:
@@ -1548,7 +1725,8 @@ class Brain:
                        f"exclusive ${ex:,.2f}, transition ${tr:,.2f}"
                        + (f" | note: {r['note']}" if "tag" in r["note"].lower() else ""))
         out.append(f"{len(ranked)} expiring players checked. Each team gets 1 franchise + 1 exclusive "
-                   f"tag (10a.1); a player can be franchise tagged only twice (10a.13).")
+                   f"tag (10a.1), plus transition tags (10b.1); a player can be franchise tagged only twice "
+                   f"(10a.13); exclusive-tagged players can't be tagged again (10c.4).")
         return "\n".join(out)
 
     async def _points_by_pos(self, pos, through_week=None):
@@ -1585,16 +1763,18 @@ class Brain:
                 r = rows.get(pid)
                 if not r or (fid and r["fid"] != fid):
                     continue
-                if r["salary"] >= avg / 2:
-                    continue
+                stage1_before = bool(re.search(r"S1\s*HO|stage\s*1|holdout", r["note"], re.I))
+                if r["salary"] >= avg / 2 and not stage1_before:
+                    continue                    # Stage 1 needs salary under half the tier average (12d)
                 m = re.search(r"\((\d{4})\)", r["drafted"])
                 rookie = bool(m and not r["drafted"].lower().startswith("auction")
                               and year - int(m.group(1)) < 2)
                 five = (str(r["length"]) == "5" and str(r["left"]).isdigit()
                         and int(r["length"]) - int(r["left"]) < 2)
-                stage1_before = bool(re.search(r"S1\s*HO|stage\s*1|holdout", r["note"], re.I))
                 raise20 = r["salary"] * (1 + SALARY_ESCALATION)
-                if rookie or five:
+                if str(r["left"]).strip() in ("0", "1"):
+                    verdict = "contract expires April 1 -> no holdout; a tag decision instead (rule 10)"
+                elif rookie or five:
                     why = "rookie (first 2 years)" if rookie else "5-yr contract (first 2 years)"
                     verdict = f"IMMUNE ({why}, rule 12a)"
                 elif stage1_before:
@@ -2510,13 +2690,16 @@ class Brain:
         taxi = money(lg.get("includeTaxiWithSalary") or 100) / 100
         ir = money(lg.get("includeIRWithSalary") or 100) / 100
         dead = {}
-        if not next_season:
-            try:
-                adj = await self.mfl.get("salaryAdjustments", max_age=600)
-                for a in self.as_list((adj.get("salaryAdjustments") or {}).get("salaryAdjustment")):
+        try:
+            rows_adj = self.as_list(((await self.mfl.get("salaryAdjustments", max_age=600))
+                                     .get("salaryAdjustments") or {}).get("salaryAdjustment"))
+            if next_season:
+                dead = next_year_dead_money(rows_adj)       # rule 8i carryover from this year's cuts
+            else:
+                for a in rows_adj:
                     dead[a.get("franchise_id")] = dead.get(a.get("franchise_id"), 0.0) + money(a.get("amount"))
-            except Exception:
-                pass
+        except Exception:
+            pass
         if next_season:
             cap = round(cap * (1 + CAP_ESCALATION), 2)
             ir = 1.0
@@ -2532,7 +2715,7 @@ class Brain:
             tot[r["fid"]] = tot.get(r["fid"], 0.0) + sal * pct
         rows = sorted(tot.items(), key=lambda x: x[1])
         label = (f"NEXT SEASON ({int(self.bot['YEAR']) + 1}) after rollover: salaries +20%, cap +5% "
-                 f"(${cap:,.2f}), years -1, IR at 100%, taxi 25%" if next_season
+                 f"(${cap:,.2f}), years -1, IR at 100%, taxi 25%, plus dead money carried over from this year's cuts (8i)" if next_season
                  else f"THIS SEASON: cap ${cap:,.2f}, taxi/IR at {taxi:.0%}/{ir:.0%}, dead money included")
         out = [f"League cap table, most room first. {label}:"]
         out += [f"{i}. {teams.get(f)}: ${v:,.2f} -> room ${cap - v:,.2f}" for i, (f, v) in enumerate(rows, 1)]
@@ -3017,7 +3200,7 @@ class Brain:
                         for p in starters))
         return "\n".join(out)
 
-    # -- Rule 4g: team-unit bye credits (TMQB/TMPK/TMPN on NFL bye get that week's position average) --
+    # -- Rule 3g: team-unit bye credits (TMQB/TMPK/TMPN on NFL bye get that week's position average) --
     TEAM_UNITS = ("TMQB", "TMPK", "TMPN")
 
     async def _week_games(self, week):
@@ -3086,7 +3269,7 @@ class Brain:
         return credits, avgs, bye, games
 
     async def bye_week_averages(self, week=None):
-        """Rule 4g bye credit for the week: average of every NFL team unit at each position that played."""
+        """Rule 3g bye credit for the week: average of every NFL team unit at each position that played."""
         cur, _ = await self._current_week()
         wk = int(week or cur)
         players = await self.mfl.players()
@@ -3107,7 +3290,7 @@ class Brain:
                 f"Week {wk} bye week averages so far (games still to play, final after Monday Night Football):")
         lines = [head] + [f"{p} - {avgs[p]:.2f}" for p in ("TMQB", "TMPK", "TMPN")]
         lines.append(f"(NFL teams on bye: {', '.join(bye) or 'none'}. Average of every team unit that played, "
-                     f"zeros included - rule 4g.)")
+                     f"zeros included - rule 3g.)")
         return "\n".join(lines)
 
     async def bye_adjusted_scores(self, week=None, team=None, standings=False, through_week=None,
@@ -3122,7 +3305,7 @@ class Brain:
             credits, avgs, bye, games = await self._bye_credit_week(wk, players)
             if not games:
                 return f"No Blue Chip games found for week {wk}."
-            out = [f"Week {wk} scores WITH rule 4g team-unit bye credits (Team QB/K/P on NFL bye get that "
+            out = [f"Week {wk} scores WITH rule 3g team-unit bye credits (Team QB/K/P on NFL bye get that "
                    f"week's average for the position: average of every NFL team unit that played, "
                    f"zeros included). Averages: " + ", ".join(f"{p} {v:.2f}" for p, v in avgs.items())
                    + f". NFL teams on bye: {', '.join(bye) or 'none'}."]
@@ -3205,7 +3388,7 @@ class Brain:
         seeds, bubble = self.bot["playoff_picture"](
             [{**r, "pf": f"{r['pf']:.2f}"} for r in table], division_of)
         span = "every week" if cfrom == 1 else (f"week {cfrom} only" if cfrom == upto else f"weeks {cfrom}-{upto}")
-        out = [f"Standings through week {upto} WITH rule 4g bye credits applied in {span}"
+        out = [f"Standings through week {upto} WITH rule 3g bye credits applied in {span}"
                + (" (other weeks as MFL has them)" if cfrom > 1 else "")
                + (f" - week(s) {sorted(set(live_weeks))} still LIVE, so those results are projections" if live_weeks else "") + ":"]
         if notes:
@@ -3576,6 +3759,14 @@ HOUSE_RULES = """
 - History: for anything from a past season (drafts, standings, stats, trades) use the history_*
   tools with the year. Team names change over the years; use the names those tools return.
 - Tags, holdouts and salary tiers: ALWAYS use tag_price, tag_candidates, holdout_report or position_tiers.
+- Cutting a player / dead cap: ALWAYS cut_cost. Extending a contract: ALWAYS extension_price.
+- Final-year extensions (rules 9l/9m/19a.4, confirmed by Mike): ANY player in the final year of his
+  contract - rookie deal OR auction signing - can be extended for 1-5 years after the new-year rollover,
+  until August 31, unless he was already extended once (9n) or is transition/exclusive tagged. Taxi,
+  traded or not doesn't matter. Math: the rollover adds 20%, then the extension adds another 20% as the
+  new year's salary, then +20% a year. Rule 9f's "24 hours after activation" is an extra in-season window
+  for taxi rookies, not a limit. After Aug 31 final-year players can't be extended. Extensions are closed
+  during the season (Weeks 5-17); the window reopens with the holdout announcement after Week 17.
   League-wide questions ("everyone", "all teams") use ONE league-wide call (tag_candidates,
   holdout_report), never a loop of per-player or per-team lookups.
   Tag and holdout prices come from SALARY tiers (current salaries = last season's at rollover);
@@ -3644,7 +3835,7 @@ HOUSE_RULES = """
     TMPK - 9.75
     TMPN - 10.57
   At most one short line after it (e.g. who's on bye). Don't add matchup impact unless asked.
-- Team-unit byes (rule 4g): when a Team QB/PK/PN's NFL team is on bye, the owner gets that week's
+- Team-unit byes (rule 3g): when a Team QB/PK/PN's NFL team is on bye, the owner gets that week's
   average for the position. The commissioners enter it after MNF as the bye unit's own score in MFL,
   so COMPLETED weeks already include it in team scores, weekly results and standings: never re-add
   credits to past weeks. Only the current week (or a week where a bye unit still shows no score)

@@ -47,7 +47,7 @@ Status key: ⬜ to do · 🔄 in progress · ✅ done
 ## Villains-bot upgrade (brief: Villains Bots/PitBoss_Upgrade_Brief.md)
 - ✅ Stage 1: start-script fix (no pip --upgrade on start)
 - ✅ Stage 2: chat reliability fixes (attachments, stay on question, roles, aliases, notes in prompt, pickers, fresh team names)
-- ⬜ Stage 3: cut_cost + extension_price calculators, re-verify holdout/tag/cap calculators, Blue Chip rules test set
+- ✅ Stage 3: cut_cost + extension_price, calculator audit (holdout Stage 2 fix, 8i carryover, floor), tests/rules_test_set.md (run it; 2 items need a ruling)
 - ⬜ Stage 4: season points under Blue Chip scoring + simulate_season (check vs MFL playerScores)
 - ⬜ Stage 5: review Mike's Blue Chip dynasty workbook -> Values/Params CSVs -> trade grades
 - ⬜ Stage 6: AI takes + grades in the transaction feed (needs GitHub secret ANTHROPIC_API_KEY)

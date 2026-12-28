@@ -1460,7 +1460,7 @@ async def faab(inter: discord.Interaction, team: Optional[str] = None):
 
 
 # ---- /byeaverages ------------------------------------------------------------
-# Rule 4g: a Team QB/PK/PN whose NFL team is on bye gets that week's average for the
+# Rule 3g: a Team QB/PK/PN whose NFL team is on bye gets that week's average for the
 # position = average of every NFL team unit at that position that played (zeros included).
 async def bye_week_averages(week):
     """(averages {pos: avg}, bye NFL teams, final?) for one NFL week."""
@@ -1481,7 +1481,7 @@ async def bye_week_averages(week):
     return avgs, bye, final
 
 
-@tree.command(name="byeaverages", description="Rule 4g bye week averages for Team QB / Team K / Team P")
+@tree.command(name="byeaverages", description="Rule 3g bye week averages for Team QB / Team K / Team P")
 @app_commands.describe(week="NFL week (leave blank for the current week)")
 async def byeaverages(inter: discord.Interaction, week: app_commands.Range[int, 1, 18] = None):
     await inter.response.defer()
@@ -1492,7 +1492,7 @@ async def byeaverages(inter: discord.Interaction, week: app_commands.Range[int, 
     e = discord.Embed(title=f"🗓️ Week {wk} bye week averages ({when})",
                       description="\n".join(lines), color=GOLD, url=LEAGUE_URL)
     e.set_footer(text=f"NFL teams on bye: {', '.join(bye) or 'none'} · Average of every team unit that "
-                      "played, zeros included (rule 4g).")
+                      "played, zeros included (rule 3g).")
     await inter.followup.send(embed=e)
 
 
@@ -1506,9 +1506,11 @@ async def capnextyear(inter: discord.Interaction):
     league = (await mfl.get("league", max_age=3600))["league"]
     cap_next = round(money(league.get("salaryCapAmount")) * (1 + cap_pct), 2)
     taxi_pct = money(league.get("includeTaxiWithSalary") or 100) / 100
+    adj = await mfl.get("salaryAdjustments", max_age=600)
+    carry = pitboss_ai.next_year_dead_money(as_list((adj.get("salaryAdjustments") or {}).get("salaryAdjustment")))
     rows = []
     for fr in await mfl.rosters():
-        total, kept, expiring_sal, expiring_n = 0.0, 0, 0.0, 0
+        total, kept, expiring_sal, expiring_n = carry.get(fr["id"], 0.0), 0, 0.0, 0
         for e in as_list(fr.get("player")):
             left = int(e["contractInfo"]) if str(e.get("contractInfo") or "").isdigit() else 0
             sal = money(e.get("salary"))
@@ -1532,7 +1534,8 @@ async def capnextyear(inter: discord.Interaction):
     await send_chunked(inter, f"🔮 {nxt} Cap Outlook (cap ${cap_next:,.2f})", lines,
                        footer=f"Rollover per rule book: salaries +{raise_pct:.0%}, cap +{cap_pct:.0%}, "
                               "IR players at 100%, taxi 25%, contracts with 1 year left drop off. "
-                              "Not included: next year's dead money, tags, holdouts, rookie picks.")
+                              "Includes dead money carried over from this year's cuts (rule 8i). "
+                              "Not included: tags, holdouts, rookie picks.")
 
 
 # ---- /owneractivity (commissioners) -------------------------------------------
